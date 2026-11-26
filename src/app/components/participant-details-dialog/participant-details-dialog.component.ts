@@ -1,4 +1,4 @@
-import { Component, Inject } from '@angular/core';
+import { Component, Inject, ChangeDetectorRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { MatDialogModule, MAT_DIALOG_DATA } from '@angular/material/dialog';
 import { MatIconModule } from '@angular/material/icon';
@@ -28,8 +28,18 @@ export interface ParticipantDialogData {
 export class ParticipantDetailsDialogComponent {
   visibleCatches: CatchRecord[] = [];
 
-  constructor(@Inject(MAT_DIALOG_DATA) public data: ParticipantDialogData) {
-    const all: CatchRecord[] = data.participant.allCatches || [];
-    this.visibleCatches = data.onlyCatchId ? all.filter((c) => c.id === data.onlyCatchId) : all;
+  constructor(
+    @Inject(MAT_DIALOG_DATA) public data: ParticipantDialogData,
+    private cdr: ChangeDetectorRef,
+  ) {
+    this.refreshVisibleCatches();
+  }
+
+  refreshVisibleCatches(): void {
+    const all: CatchRecord[] = this.data.participant.allCatches || [];
+    this.visibleCatches = this.data.onlyCatchId
+      ? all.filter((c) => c.id === this.data.onlyCatchId)
+      : all;
+    this.cdr.detectChanges();
   }
 }

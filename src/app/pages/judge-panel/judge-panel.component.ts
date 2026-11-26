@@ -1,4 +1,4 @@
-import { Component, OnInit, ChangeDetectorRef } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectorRef, NgZone } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, RouterModule } from '@angular/router';
@@ -10,6 +10,7 @@ import { MatSelectModule } from '@angular/material/select';
 import { MatButtonModule } from '@angular/material/button';
 import { MatIconModule } from '@angular/material/icon';
 import { MatSnackBar, MatSnackBarModule } from '@angular/material/snack-bar';
+import { Subscription } from 'rxjs';
 import { AuthService } from '../../services/auth.service';
 import { TournamentService } from '../../services/tournament.service';
 import {
@@ -38,7 +39,7 @@ import {
   templateUrl: './judge-panel.component.html',
   styleUrl: './judge-panel.component.scss',
 })
-export class JudgePanelComponent implements OnInit {
+export class JudgePanelComponent implements OnInit, OnDestroy {
   slug = '';
   profile: UserProfile | null = null;
   tournament: Tournament | null = null;
@@ -53,6 +54,7 @@ export class JudgePanelComponent implements OnInit {
 
   saving = false;
   errorMessage = '';
+  private realtimeSub?: Subscription;
 
   constructor(
     private route: ActivatedRoute,
@@ -60,6 +62,7 @@ export class JudgePanelComponent implements OnInit {
     private tournamentService: TournamentService,
     private snackBar: MatSnackBar,
     private cdr: ChangeDetectorRef,
+    private ngZone: NgZone,
   ) {}
 
   get currentSelectedParticipant(): RankedParticipant | undefined {
@@ -70,6 +73,25 @@ export class JudgePanelComponent implements OnInit {
     this.slug = this.route.snapshot.paramMap.get('slug') || '';
     this.profile = await this.auth.initSession();
     await this.loadTournamentData();
+
+    if (this.tournament) {
+      this.subscribeToRealtime(this.tournament.id);
+    }
+  }
+
+  ngOnDestroy(): void {
+    this.realtimeSub?.unsubscribe();
+  }
+
+  private subscribeToRealtime(tournamentId: string): void {
+    this.realtimeSub?.unsubscribe();
+    this.realtimeSub = this.tournamentService
+      .watchTournamentChanges(tournamentId, 'judge-panel')
+      .subscribe(() => {
+        this.ngZone.run(() => {
+          this.loadTournamentData();
+        });
+      });
   }
 
   async loadTournamentData(): Promise<void> {

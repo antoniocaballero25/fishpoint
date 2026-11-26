@@ -1,6 +1,8 @@
-import { Injectable } from "@angular/core";
-import { SupabaseService } from "./supabase.service";
-import { ImageCompressorService } from "./image-compressor.service";
+import { Injectable } from '@angular/core';
+import { Observable, Subject } from 'rxjs';
+import { RealtimeChannel } from '@supabase/supabase-js';
+import { SupabaseService } from './supabase.service';
+import { ImageCompressorService } from './image-compressor.service';
 import {
   CatchRecord,
   ExcelParticipantInput,
@@ -11,10 +13,15 @@ import {
   SpecialAward,
   Tournament,
   UserProfile,
-} from "../models/fishpoint.models";
+} from '../models/fishpoint.models';
+
+export interface TournamentRealtimeEvent {
+  table: 'catches' | 'participants';
+  eventType: 'INSERT' | 'UPDATE' | 'DELETE' | string;
+}
 
 @Injectable({
-  providedIn: "root",
+  providedIn: 'root',
 })
 export class TournamentService {
   constructor(
@@ -22,26 +29,72 @@ export class TournamentService {
     private compressor: ImageCompressorService,
   ) {}
 
+  // --- TIEMPO REAL (SUPABASE REALTIME) ---
+  watchTournamentChanges(
+    tournamentId: string,
+    channelPrefix = 'tournament',
+  ): Observable<TournamentRealtimeEvent> {
+    const changes$ = new Subject<TournamentRealtimeEvent>();
+    const channelName = `${channelPrefix}-${tournamentId}-${Date.now()}`;
+
+    const channel: RealtimeChannel = this.supabase.client
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'catches',
+          filter: `tournament_id=eq.${tournamentId}`,
+        },
+        (payload) => {
+          changes$.next({
+            table: 'catches',
+            eventType: payload.eventType,
+          });
+        },
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'participants',
+          filter: `tournament_id=eq.${tournamentId}`,
+        },
+        (payload) => {
+          changes$.next({
+            table: 'participants',
+            eventType: payload.eventType,
+          });
+        },
+      )
+      .subscribe();
+
+    return new Observable<TournamentRealtimeEvent>((subscriber) => {
+      const sub = changes$.subscribe(subscriber);
+      return () => {
+        sub.unsubscribe();
+        changes$.complete();
+        this.supabase.client.removeChannel(channel);
+      };
+    });
+  }
+
   // --- SUBIDA DE IMÁGENES OPTIMIZADAS ---
-  async uploadOptimizedImage(
-    file: File,
-    folder: string,
-    maxDim = 1280,
-  ): Promise<string> {
+  async uploadOptimizedImage(file: File, folder: string, maxDim = 1280): Promise<string> {
     const compressed = await this.compressor.compressImage(file, maxDim, 0.8);
     const uniquePath = `${folder}/${Date.now()}-${Math.random().toString(36).substring(2, 8)}-${compressed.name}`;
 
     const { error } = await this.supabase.client.storage
-      .from("fishpoint-media")
+      .from('fishpoint-media')
       .upload(uniquePath, compressed, { upsert: true });
 
     if (error) {
       throw new Error(`Error al subir imagen: ${error.message}`);
     }
 
-    const { data } = this.supabase.client.storage
-      .from("fishpoint-media")
-      .getPublicUrl(uniquePath);
+    const { data } = this.supabase.client.storage.from('fishpoint-media').getPublicUrl(uniquePath);
 
     return data.publicUrl;
   }
@@ -49,9 +102,9 @@ export class TournamentService {
   // --- LECTURA DE TORNEOS ---
   async getAllTournaments(): Promise<Tournament[]> {
     const { data, error } = await this.supabase.client
-      .from("tournaments")
-      .select("*")
-      .order("created_at", { ascending: false });
+      .from('tournaments')
+      .select('*')
+      .order('created_at', { ascending: false });
 
     if (error) throw error;
     return (data || []) as Tournament[];
@@ -64,41 +117,34 @@ export class TournamentService {
     catches: CatchRecord[];
   }> {
     const { data: tournament, error: tError } = await this.supabase.client
-      .from("tournaments")
-      .select("*")
-      .eq("slug", slug)
+      .from('tournaments')
+      .select('*')
+      .eq('slug', slug)
       .single();
 
     if (tError || !tournament) {
-      throw new Error("Concurso no encontrado.");
+      throw new Error('Concurso no encontrado.');
     }
 
     const [awardsRes, participantsRes, catchesRes] = await Promise.all([
       this.supabase.client
-        .from("special_awards")
-        .select("*")
-        .eq("tournament_id", tournament.id)
-        .order("sort_order", { ascending: true }),
+        .from('special_awards')
+        .select('*')
+        .eq('tournament_id', tournament.id)
+        .order('sort_order', { ascending: true }),
+      this.supabase.client.from('participants').select('*').eq('tournament_id', tournament.id),
       this.supabase.client
-        .from("participants")
-        .select("*")
-        .eq("tournament_id", tournament.id),
-      this.supabase.client
-        .from("catches")
-        .select("*")
-        .eq("tournament_id", tournament.id)
-        .order("weight", { ascending: false }),
+        .from('catches')
+        .select('*')
+        .eq('tournament_id', tournament.id)
+        .order('weight', { ascending: false }),
     ]);
 
     const awards = (awardsRes.data || []) as SpecialAward[];
     const participants = (participantsRes.data || []) as Participant[];
     const catches = (catchesRes.data || []) as CatchRecord[];
 
-    const leaderboard = this.buildRankedLeaderboard(
-      participants,
-      catches,
-      tournament.max_fishes,
-    );
+    const leaderboard = this.buildRankedLeaderboard(participants, catches, tournament.max_fishes);
 
     return {
       tournament: tournament as Tournament,
@@ -119,10 +165,7 @@ export class TournamentService {
         .sort((a, b) => Number(b.weight) - Number(a.weight));
 
       const countedCatches = pCatches.filter((c) => c.is_counted);
-      const totalWeight = countedCatches.reduce(
-        (sum, c) => sum + Number(c.weight),
-        0,
-      );
+      const totalWeight = countedCatches.reduce((sum, c) => sum + Number(c.weight), 0);
       const limit = maxFishes ?? 5; // Si no hay límite, mostramos los 5 mayores en tabla (Opción A)
 
       return {
@@ -148,10 +191,7 @@ export class TournamentService {
 
   // --- CREACIÓN COMPLETA DE UN CONCURSO DESDE EL FORMULARIO ---
   async createTournamentWizard(payload: {
-    tournament: Omit<
-      Tournament,
-      "id" | "created_at" | "logo_url" | "sponsor_banners"
-    >;
+    tournament: Omit<Tournament, 'id' | 'created_at' | 'logo_url' | 'sponsor_banners'>;
     logoFile: File | null;
     sponsorFiles: File[];
     awards: NewAwardInput[];
@@ -178,7 +218,7 @@ export class TournamentService {
     }
 
     const { data: created, error: createError } = await this.supabase.client
-      .from("tournaments")
+      .from('tournaments')
       .insert({
         ...payload.tournament,
         logo_url: logoUrl,
@@ -188,7 +228,7 @@ export class TournamentService {
       .single();
 
     if (createError || !created) {
-      throw new Error(createError?.message || "Error al crear el concurso.");
+      throw new Error(createError?.message || 'Error al crear el concurso.');
     }
 
     const tournament = created as Tournament;
@@ -202,9 +242,7 @@ export class TournamentService {
         text_color: a.text_color,
         sort_order: index,
       }));
-      const { error } = await this.supabase.client
-        .from("special_awards")
-        .insert(awardsToInsert);
+      const { error } = await this.supabase.client.from('special_awards').insert(awardsToInsert);
       if (error) throw new Error(`Error creando premios: ${error.message}`);
     }
 
@@ -217,20 +255,14 @@ export class TournamentService {
         zone: p.zone ? p.zone.trim() : null,
       }));
       const { error } = await this.supabase.client
-        .from("participants")
+        .from('participants')
         .insert(participantsToInsert);
-      if (error)
-        throw new Error(`Error importando participantes: ${error.message}`);
+      if (error) throw new Error(`Error importando participantes: ${error.message}`);
     }
 
     // 3. Crear Cuentas de Jueces asociadas al concurso
     for (const judge of payload.judges) {
-      await this.createJudge(
-        judge.username,
-        judge.password,
-        tournament.id,
-        judge.assigned_zone,
-      );
+      await this.createJudge(judge.username, judge.password, tournament.id, judge.assigned_zone);
     }
 
     return tournament;
@@ -239,11 +271,11 @@ export class TournamentService {
   // --- GESTIÓN DE JUECES (SUPER-ADMIN) ---
   async getJudgesByTournament(tournamentId: string): Promise<UserProfile[]> {
     const { data, error } = await this.supabase.client
-      .from("user_profiles")
-      .select("*")
-      .eq("tournament_id", tournamentId)
-      .eq("role", "judge")
-      .order("created_at", { ascending: true });
+      .from('user_profiles')
+      .select('*')
+      .eq('tournament_id', tournamentId)
+      .eq('role', 'judge')
+      .order('created_at', { ascending: true });
 
     if (error) throw error;
     return (data || []) as UserProfile[];
@@ -255,32 +287,25 @@ export class TournamentService {
     tournamentId: string,
     assignedZone: string | null,
   ): Promise<void> {
-    const { error } = await this.supabase.client.rpc("admin_create_judge", {
+    const { error } = await this.supabase.client.rpc('admin_create_judge', {
       p_username: username,
       p_password: password,
       p_tournament_id: tournamentId,
       p_assigned_zone: assignedZone,
     });
-    if (error)
-      throw new Error(`Error creando juez (${username}): ${error.message}`);
+    if (error) throw new Error(`Error creando juez (${username}): ${error.message}`);
   }
 
-  async resetJudgePassword(
-    judgeId: string,
-    newPassword: string,
-  ): Promise<void> {
-    const { error } = await this.supabase.client.rpc(
-      "admin_reset_judge_password",
-      {
-        p_judge_id: judgeId,
-        p_new_password: newPassword,
-      },
-    );
+  async resetJudgePassword(judgeId: string, newPassword: string): Promise<void> {
+    const { error } = await this.supabase.client.rpc('admin_reset_judge_password', {
+      p_judge_id: judgeId,
+      p_new_password: newPassword,
+    });
     if (error) throw new Error(error.message);
   }
 
   async deleteJudge(judgeId: string): Promise<void> {
-    const { error } = await this.supabase.client.rpc("admin_delete_judge", {
+    const { error } = await this.supabase.client.rpc('admin_delete_judge', {
       p_judge_id: judgeId,
     });
     if (error) throw new Error(error.message);
@@ -303,7 +328,7 @@ export class TournamentService {
       );
     }
 
-    const { error } = await this.supabase.client.from("catches").insert({
+    const { error } = await this.supabase.client.from('catches').insert({
       tournament_id: params.tournamentId,
       participant_id: params.participantId,
       weight: params.weight,
@@ -317,30 +342,24 @@ export class TournamentService {
   }
 
   async deleteCatch(catchId: string): Promise<void> {
-    const { error } = await this.supabase.client
-      .from("catches")
-      .delete()
-      .eq("id", catchId);
+    const { error } = await this.supabase.client.from('catches').delete().eq('id', catchId);
     if (error) throw new Error(error.message);
   }
 
   // --- EDICIÓN COMPLETA DEL CONCURSO (SUPER-ADMIN) ---
-  async updateTournament(
-    tournamentId: string,
-    updates: Partial<Tournament>,
-  ): Promise<void> {
+  async updateTournament(tournamentId: string, updates: Partial<Tournament>): Promise<void> {
     const { error } = await this.supabase.client
-      .from("tournaments")
+      .from('tournaments')
       .update(updates)
-      .eq("id", tournamentId);
+      .eq('id', tournamentId);
     if (error) throw new Error(error.message);
   }
 
   async deleteTournament(tournamentId: string): Promise<void> {
     const { error } = await this.supabase.client
-      .from("tournaments")
+      .from('tournaments')
       .delete()
-      .eq("id", tournamentId);
+      .eq('id', tournamentId);
     if (error) throw new Error(error.message);
   }
 
@@ -350,48 +369,36 @@ export class TournamentService {
       names: string;
     },
   ): Promise<void> {
-    const { error } = await this.supabase.client
-      .from("participants")
-      .upsert(participant);
+    const { error } = await this.supabase.client.from('participants').upsert(participant);
     if (error) throw new Error(error.message);
   }
 
-  async insertParticipantsBulk(
-    tournamentId: string,
-    rows: ExcelParticipantInput[],
-  ): Promise<void> {
+  async insertParticipantsBulk(tournamentId: string, rows: ExcelParticipantInput[]): Promise<void> {
     const payload = rows.map((r) => ({
       tournament_id: tournamentId,
       names: r.names.trim(),
       pesquil: r.pesquil,
       zone: r.zone ? r.zone.trim() : null,
     }));
-    const { error } = await this.supabase.client
-      .from("participants")
-      .insert(payload);
+    const { error } = await this.supabase.client.from('participants').insert(payload);
     if (error) throw new Error(error.message);
   }
 
   async deleteParticipant(participantId: string): Promise<void> {
     const { error } = await this.supabase.client
-      .from("participants")
+      .from('participants')
       .delete()
-      .eq("id", participantId);
+      .eq('id', participantId);
     if (error) throw new Error(error.message);
   }
 
-  async addSpecialAward(award: Omit<SpecialAward, "id">): Promise<void> {
-    const { error } = await this.supabase.client
-      .from("special_awards")
-      .insert(award);
+  async addSpecialAward(award: Omit<SpecialAward, 'id'>): Promise<void> {
+    const { error } = await this.supabase.client.from('special_awards').insert(award);
     if (error) throw new Error(error.message);
   }
 
   async deleteSpecialAward(awardId: string): Promise<void> {
-    const { error } = await this.supabase.client
-      .from("special_awards")
-      .delete()
-      .eq("id", awardId);
+    const { error } = await this.supabase.client.from('special_awards').delete().eq('id', awardId);
     if (error) throw new Error(error.message);
   }
 }
